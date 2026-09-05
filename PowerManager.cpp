@@ -93,6 +93,32 @@
   #define POWERMANAGER_MIN_OFF_MS 2000
 #endif
 
+// fuse / main power sensing on free AW9523 input ports: per-output fuse sense and a main
+// power rail sense, shown as status dots on the Info page and in the segment "Power relays"
+// menu. Ports use the same virtual pin numbers as the relays (100-115), -1 = not sensed.
+#ifndef POWERMANAGER_FUSE_PINS
+  #define POWERMANAGER_FUSE_PINS -1        // per-relay fuse sense port, list in POWERMANAGER_PINS order
+#endif
+#ifndef POWERMANAGER_MAIN_SENSE_PIN
+  #define POWERMANAGER_MAIN_SENSE_PIN -1   // main power rail sense port
+#endif
+// input polarity: fuse inputs are commonly derived from a blown-fuse indicator circuit and
+// read HIGH when the fuse is open (Dig-Next-4 v0r2); the main rail sense reads HIGH when
+// power is present. Each group can be inverted separately.
+#ifndef POWERMANAGER_FUSE_SENSE_INVERT
+  #define POWERMANAGER_FUSE_SENSE_INVERT false // true: fuse input reads high when the fuse is blown
+#endif
+#ifndef POWERMANAGER_MAIN_SENSE_INVERT
+  #define POWERMANAGER_MAIN_SENSE_INVERT false // true: main input reads low when power is present
+#endif
+#define POWERMANAGER_SENSE_GRACE_MS 1000   // rail rise/inrush grace before missing voltage counts as a fault
+
+// sense input status (Info page dots, "fu"/"main" in the state JSON)
+#define SENSE_NA    0  // not configured / expander not found
+#define SENSE_OK    1  // voltage present (green)
+#define SENSE_FAULT 2  // voltage missing while the main rail is up - blown fuse / dead rail (red)
+#define SENSE_IDLE  3  // voltage missing, nothing to judge: main rail not up / main power not present (grey)
+
 // power-on blackout phases (relay_t.boPhase)
 #define BO_NONE 0
 #define BO_PRE  1  // sending black frames, port still off
@@ -186,6 +212,7 @@ typedef struct relay_t {
   uint16_t delayOn;     // seconds to wait before switching the relay on
   uint16_t delayOff;    // seconds to wait before switching the relay off
   int8_t segment;       // segment this relay follows: -1 = not coupled, 0..MAX_NUM_SEGMENTS-1 = segment id, 99 = any segment on
+  int8_t fusePin;       // AW9523 port sensing this output's post-fuse voltage (virtual pin 100-115, -1 = off)
   char name[POWERMANAGER_NAME_LEN]; // user-friendly name (e.g. physical output port), shown in UI/Info/HA
 } Relay;
 
@@ -222,6 +249,15 @@ class PowerManager : public Usermod {
     bool     HAautodiscovery;
     uint16_t periodicBroadcastSec;
     unsigned long lastBroadcast;
+    // fuse / main power sensing (AW9523 input ports)
+    int8_t   mainSensePin;      // main power rail sense port (virtual pin 100-115, -1 = off)
+    bool     fuseSenseInvert;   // fuse inputs read high when the fuse is blown (indicator circuit)
+    bool     mainSenseInvert;   // main input reads low when power is present
+    uint16_t _senseMask;        // AW9523 ports configured as sense inputs (bit n = port n)
+    uint16_t _fuseMask;         // subset of _senseMask that are fuse inputs
+    uint16_t _senseStable;      // debounced sense state, bit set = voltage present (invert applied)
+    uint16_t _senseRaw;         // last raw sample (debouncing)
+    uint8_t  _senseCnt;         // consecutive identical raw samples
 
     // strings to reduce flash memory usage (used more than twice)
     static const char _name[];
@@ -252,15 +288,26 @@ class PowerManager : public Usermod {
     static const char _master[];
     static const char _mainSync[];
     static const char _takeOver[];
+    static const char _fusePin[];
+    static const char _mainSense[];
+    static const char _fuseInv[];
+    static const char _mainInv[];
 
     void handleOffTimer();
     void handleSegmentCoupling();
     void handleBlackout();
+    void handleSensing();
+    uint8_t fuseDot(uint8_t r);
+    uint8_t mainDot();
+    String  senseDotHtml(uint8_t st);
+    // debounced "voltage present" state of a sense port (invert already applied)
+    inline bool senseHigh(int8_t pin) { return pin >= 100 && ((_senseStable >> (pin-100)) & 1); }
     void beginFadePhase(uint8_t r);
     void restartSegmentFade(uint8_t r);
     void cancelSegTransitions(uint8_t r);
     bool isSegFading(uint8_t r);
     bool masterHoldsOn();
+    bool awaitingPower(uint8_t r);
     bool dependentsStillOn();
     void setSegmentLink(uint8_t relay, int seg, bool persist = true);
     void InitHtmlAPIHandle();
@@ -269,6 +316,12 @@ class PowerManager : public Usermod {
 
     // number of output ports the configured expander provides (expander pins are 100 .. 100+count-1)
     inline uint8_t expanderPortCount() { return expanderType == EXPANDER_AW9523 ? 16 : 8; }
+
+    // expander configured AND the global I2C bus usable. Deliberately a runtime check that
+    // never rewrites the configuration: WLED sets i2c_sda/i2c_scl to -1 when its I2C re-init
+    // fails (on ESP32 that happens on any runtime /json/cfg POST, since Wire is already up),
+    // and the configured expander type and relay ports must survive that untouched.
+    inline bool expanderAvailable() { return expanderType != EXPANDER_NONE && i2c_sda >= 0 && i2c_scl >= 0; }
 
     // relay is coupled to a segment (exclusively segment-driven, no external/button control)
     inline bool isCoupled(uint8_t r) { return _relay[r].segment >= 0; }
@@ -294,7 +347,7 @@ class PowerManager : public Usermod {
     byte    awRegWrite8(uint8_t reg, uint8_t value);
     byte    awRegWrite16(uint8_t reg, uint16_t value);
     int16_t awRegRead8(uint8_t reg); // returns -1 on I2C error
-    void    initAW9523(uint16_t state, uint16_t used);
+    void    initAW9523(uint16_t state, uint16_t used, uint16_t sense);
 
     void publishMqtt(int relay);
 #ifndef WLED_DISABLE_MQTT
@@ -577,10 +630,12 @@ int16_t PowerManager::awRegRead8(uint8_t reg) {
 
 /**
  * initialise AW9523: verify chip ID, then configure only the ports used by relays
- * (GPIO mode, output direction, interrupts masked) without disturbing other ports.
- * state = desired output level per port (invert already applied), used = ports owned by relays
+ * (GPIO mode, output direction, interrupts masked) and the sense inputs (GPIO mode, input
+ * direction) without disturbing other ports.
+ * state = desired output level per port (invert already applied), used = ports owned by
+ * relays, sense = ports read as fuse / main power sense inputs
  */
-void PowerManager::initAW9523(uint16_t state, uint16_t used) {
+void PowerManager::initAW9523(uint16_t state, uint16_t used, uint16_t sense) {
   awFound = (awRegRead8(AW9523_REG_ID) == AW9523_ID_VALUE);
   if (!awFound) {
     DEBUG_PRINTLN(F("AW9523 not found."));
@@ -599,12 +654,13 @@ void PowerManager::initAW9523(uint16_t state, uint16_t used) {
   awRegWrite8(AW9523_REG_GCR, ((gcr < 0 ? 0 : gcr) & 0x03) | (awP0PushPull ? AW9523_GCR_GPOMD : 0));
 
   for (int p = 0; p < 2; p++) { // p=0: P0_x registers, p=1: P1_x registers
-    uint8_t mask = used >> (8*p);
-    if (!mask) continue;
+    uint8_t oMask = used >> (8*p);   // relay outputs
+    uint8_t iMask = sense >> (8*p);  // sense inputs (polled, so interrupts stay masked too)
+    if (!oMask && !iMask) continue;
     int16_t v;
-    v = awRegRead8(AW9523_REG_MODE0+p); if (v >= 0) awRegWrite8(AW9523_REG_MODE0+p, v | mask);  // GPIO mode
-    v = awRegRead8(AW9523_REG_CFG0+p);  if (v >= 0) awRegWrite8(AW9523_REG_CFG0+p, v & ~mask);  // output direction
-    v = awRegRead8(AW9523_REG_INT0+p);  if (v >= 0) awRegWrite8(AW9523_REG_INT0+p, v | mask);   // interrupts off
+    v = awRegRead8(AW9523_REG_MODE0+p); if (v >= 0) awRegWrite8(AW9523_REG_MODE0+p, v | oMask | iMask);      // GPIO mode
+    v = awRegRead8(AW9523_REG_CFG0+p);  if (v >= 0) awRegWrite8(AW9523_REG_CFG0+p, (v & ~oMask) | iMask);    // direction
+    v = awRegRead8(AW9523_REG_INT0+p);  if (v >= 0) awRegWrite8(AW9523_REG_INT0+p, v | oMask | iMask);       // interrupts off
   }
   DEBUG_PRINTLN(F("AW9523 inited."));
 }
@@ -632,8 +688,17 @@ PowerManager::PowerManager()
   , HAautodiscovery(POWERMANAGER_HA_DISCOVERY)
   , periodicBroadcastSec(60)
   , lastBroadcast(0)
+  , mainSensePin(POWERMANAGER_MAIN_SENSE_PIN)
+  , fuseSenseInvert(POWERMANAGER_FUSE_SENSE_INVERT)
+  , mainSenseInvert(POWERMANAGER_MAIN_SENSE_INVERT)
+  , _senseMask(0)
+  , _fuseMask(0)
+  , _senseStable(0)
+  , _senseRaw(0)
+  , _senseCnt(0)
 {
   const int8_t defPins[] = {POWERMANAGER_PINS};
+  const int8_t defFusePins[] = {POWERMANAGER_FUSE_PINS};
   const int8_t relayDelays[] = {POWERMANAGER_DELAYS};
   const bool relayExternals[] = {POWERMANAGER_EXTERNALS};
   const bool relayInverts[] = {POWERMANAGER_INVERTS};
@@ -656,6 +721,7 @@ PowerManager::PowerManager()
     _boStart[i]        = 0;
     _onAt[i]           = 0;
     _offAt[i]          = 0;
+    _relay[i].fusePin  = i < COUNT_OF(defFusePins) ? defFusePins[i] : -1;
     strlcpy(_relay[i].name, i < COUNT_OF(relayNames) ? relayNames[i] : "", POWERMANAGER_NAME_LEN);
   }
   // relay 0 is the dedicated Master AC relay slot; only it may follow all segments
@@ -672,6 +738,7 @@ PowerManager::PowerManager()
  */
 void PowerManager::switchRelay(uint8_t relay, bool mode) {
   if (relay>=POWERMANAGER_MAX_RELAYS || _relay[relay].pin<0) return;
+  if (_relay[relay].pin >= 100 && !expanderAvailable()) return; // expander relay without a usable I2C bus: inert
   if (_relay[relay].state != mode) { // timestamps drive the stabilization and minimum off-time windows
     if (mode) _onAt[relay]  = millis();
     else      _offAt[relay] = millis();
@@ -826,9 +893,8 @@ void PowerManager::publishHomeAssistantAutodiscovery() {
  * You can use it to initialize variables, sensors or similar.
  */
 void PowerManager::setup() {
-  // pins retrieved from cfg.json (readFromConfig()) prior to running setup()
-  // if we want an I2C port expander the I2C pins need to be valid
-  if (i2c_sda<0 || i2c_scl<0) expanderType = EXPANDER_NONE;
+  // pins retrieved from cfg.json (readFromConfig()) prior to running setup(). An expander
+  // without a usable I2C bus is left configured but inert (see expanderAvailable()).
 
   uint16_t state = 0; // desired expander output levels (invert applied)
   uint16_t used  = 0; // expander ports used by relays
@@ -841,6 +907,7 @@ void PowerManager::setup() {
         _relay[i].pin = -1; // no expander configured or port out of range
         continue;
       }
+      if (!expanderAvailable()) continue; // I2C bus not usable right now: keep the config, relay stays inert
       if (!_relay[i].external && !isCoupled(i)) _relay[i].state = takeOverRelays ? false : !offMode;
       state |= (uint16_t)(_relay[i].invert ? !_relay[i].state : _relay[i].state) << port;
       used  |= (uint16_t)1 << port;
@@ -855,11 +922,27 @@ void PowerManager::setup() {
       }
     }
   }
-  if (expanderType == EXPANDER_PCF8574) {
+  // fuse / main power sense inputs (AW9523 only): free expander ports; a port already used
+  // by a relay is never reconfigured as an input (the relay wins, the sense entry is ignored)
+  _senseMask = 0; _fuseMask = 0; _senseStable = 0; _senseRaw = 0; _senseCnt = 0;
+  if (expanderType == EXPANDER_AW9523) {
+    for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
+      if (i == 0 && masterEnabled) continue; // the Master AC relay has no fuse sense (main rail = main power sense)
+      int8_t sp = _relay[i].fusePin;
+      if (sp >= 100 && sp < 100+(int)expanderPortCount() && !(used & (1<<(sp-100)))) _fuseMask |= 1<<(sp-100);
+    }
+    _senseMask = _fuseMask;
+    if (mainSensePin >= 100 && mainSensePin < 100+(int)expanderPortCount() && !(used & (1<<(mainSensePin-100))))
+      _senseMask |= 1<<(mainSensePin-100);
+  }
+
+  if (!expanderAvailable()) {
+    awFound = false; // nothing to talk to: expander relays and sensing stay inert until I2C is back
+  } else if (expanderType == EXPANDER_PCF8574) {
     IOexpanderWrite(expanderAddr, (uint8_t)state);  // init expander (set all outputs)
     DEBUG_PRINTLN(F("PCF8574 inited."));
   } else if (expanderType == EXPANDER_AW9523) {
-    initAW9523(state, used);
+    initAW9523(state, used, _senseMask);
   }
   _oldMode = offMode;
   initDone = true;
@@ -890,6 +973,73 @@ void PowerManager::loop() {
 
   handleOffTimer();
   handleSegmentCoupling();
+  handleSensing();
+}
+
+/**
+ * 10x/s tick: poll the AW9523 sense inputs (per-output fuse sense, main power rail sense).
+ * Debounced over 3 identical samples (~300ms); an I2C hiccup keeps the last stable state.
+ */
+void PowerManager::handleSensing() {
+  if (!_senseMask || expanderType != EXPANDER_AW9523 || !awFound) return;
+  int16_t lo = awRegRead8(AW9523_REG_IN0);
+  int16_t hi = awRegRead8(AW9523_REG_IN0+1);
+  if (lo < 0 || hi < 0) return;
+  uint16_t raw = (((uint16_t)hi << 8) | (uint8_t)lo) & _senseMask;
+  // normalise to "voltage present" per group: fuse inputs of the indicator type read high
+  // when the fuse is BLOWN, the main input may be wired active low
+  uint16_t inv = (fuseSenseInvert ? _fuseMask : 0) | (mainSenseInvert ? (_senseMask & ~_fuseMask) : 0);
+  raw ^= inv;
+  if (raw == _senseRaw) { if (_senseCnt < 3) _senseCnt++; }
+  else { _senseRaw = raw; _senseCnt = 1; }
+  if (_senseCnt >= 3) _senseStable = raw;
+}
+
+/**
+ * status of one relay's fuse sense input (SENSE_* levels). Voltage present is always green.
+ * The fuses sit UPSTREAM of the output MOSFETs (Dig-Next-4 v0r2), so the post-fuse sense
+ * node is live whenever the main rail is up - a blown fuse is detectable regardless of the
+ * output's own on/off state. Missing voltage is therefore a fault (red) whenever the main
+ * rail is confirmed up: by the hardware main sense when configured (already debounced, no
+ * extra grace needed), otherwise by the Master AC relay being on past its stabilization
+ * window. Without either reference a dead sense cannot be told apart from the PSU simply
+ * being off - grey.
+ */
+uint8_t PowerManager::fuseDot(uint8_t r) {
+  int8_t sp = _relay[r].fusePin;
+  if (sp < 100 || !awFound || !(_senseMask & (1<<(sp-100)))) return SENSE_NA;
+  bool mainUp = (mainSensePin >= 100 && (_senseMask & (1<<(mainSensePin-100)))) ? senseHigh(mainSensePin)
+              : (masterEnabled && _relay[0].state
+                 && (millis() - _onAt[0] > stabilizeSec*1000UL + POWERMANAGER_SENSE_GRACE_MS));
+  bool present = senseHigh(sp); // already normalised: true = fuse intact / voltage after the fuse
+  // an indicator-type input (inverted) also reads "intact" when there is no power at all,
+  // so it can only be trusted while the main rail is up; a voltage-type input reading
+  // "present" is proof by itself
+  if (!mainUp) return (present && !fuseSenseInvert) ? SENSE_OK : SENSE_IDLE;
+  return present ? SENSE_OK : SENSE_FAULT;
+}
+
+/**
+ * status of the main power rail sense input. Missing voltage is a fault (red) once the Master
+ * AC relay has been on past the PSU stabilization window (plus grace) - the relay closed but
+ * no power arrived on the main terminals. Without that expectation (relay off, or no master
+ * relay configured) an absent rail is just "not present" (grey).
+ */
+uint8_t PowerManager::mainDot() {
+  if (mainSensePin < 100 || !awFound || !(_senseMask & (1<<(mainSensePin-100)))) return SENSE_NA;
+  if (senseHigh(mainSensePin)) return SENSE_OK;
+  bool expected = masterEnabled && _relay[0].state
+    && (millis() - _onAt[0] > stabilizeSec*1000UL + POWERMANAGER_SENSE_GRACE_MS);
+  return expected ? SENSE_FAULT : SENSE_IDLE;
+}
+
+// colored status dot for the Info page (values render as raw HTML there)
+String PowerManager::senseDotHtml(uint8_t st) {
+  static const char* const dotCol[] = {"#888", "#2c2", "#e33", "#888"}; // NA, OK, FAULT, IDLE
+  String d = F("<span style='color:");
+  d += dotCol[st < 4 ? st : 0];
+  d += F("'>&#9679;</span>");
+  return d;
 }
 
 // --------------------------------------------------------------------------------------------
@@ -908,6 +1058,12 @@ void PowerManager::loop() {
 //   BO_FADE: transitions are force-completed so a stale one (e.g. armed by a global power
 //            toggle, with a non-black "from" state) cannot corrupt the restart; one serviced
 //            frame later restartSegmentFade() fades the segment up from black
+//
+// From the first frame after a segment is switched on (or after boot) until its port really
+// delivers power, handleOverlayDraw() keeps the segment black as well (awaitingPower()): the
+// tick that starts the sequence runs at 10Hz, and the normal frames rendered in between show
+// up as a "blip" wherever the LEDs are powered regardless of the relay (master relay not
+// wired, bench supply, boot with the supply already up).
 // --------------------------------------------------------------------------------------------
 
 /**
@@ -1137,13 +1293,35 @@ void PowerManager::handleBlackout() {
 }
 
 /**
- * paint the segments of relays in a power-on blackout window black (called for every frame,
- * after effects are rendered and just before strip.show())
+ * does a coupled relay's segment want power that its port is not delivering yet? True while a
+ * power-on sequence runs (BO_PRE/BO_POST/BO_FADE) and, with blackout enabled, already from the
+ * very first frame after the segment was switched on: the 10Hz coupling tick starts the
+ * sequence up to 100ms later, and until then WLED would render normal frames - harmless on a
+ * port that is really unpowered, but a visible blip on hardware where power is present anyway
+ * (a Master AC relay that is configured but not wired, a bench supply, boot with the supply
+ * already up). The same rule covers the other waits in the power-on path (delay-on-s,
+ * min-off-ms, dependents waiting for the master's stabilization). A port that cannot be
+ * driven at all (expander without I2C) is not blacked out - that would only hide the problem.
+ */
+bool PowerManager::awaitingPower(uint8_t r) {
+  if (_relay[r].pin < 0 || !isCoupled(r)) return false;
+  if (_relay[r].boPhase != BO_NONE) return true;          // power-on sequence running
+  if (_relay[r].state || !(boPreMs || boPostMs)) return false; // port energised / blackout disabled
+  if (_relay[r].pin >= 100 && !expanderAvailable()) return false;
+  if (offMode) return false;
+  bool segOn = false;
+  forOwnedSegments(r, [&segOn](Segment &seg) { segOn |= seg.on; });
+  return segOn;                                            // wants power, port still off
+}
+
+/**
+ * paint the segments of relays whose port is not delivering power yet black (called for every
+ * frame, after effects are rendered and just before strip.show())
  */
 void PowerManager::handleOverlayDraw() {
   if (!enabled) return;
   for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
-    if (_relay[i].boPhase == BO_NONE || _relay[i].pin < 0) continue;
+    if (!awaitingPower(i)) continue;
     if (_relay[i].segment == POWERMANAGER_SEG_ANY) { // master relay: black out the whole strip
       unsigned len = strip.getLengthTotal();
       for (unsigned p = 0; p < len; p++) strip.setPixelColor(p, 0);
@@ -1200,6 +1378,10 @@ void PowerManager::addUIInjectCode(Print &dest) {
   dest.print(F(
       "pmR.forEach(r=>{"
         "let lb=pmE('label');lb.className='check revchkl';"
+        "if(r.fu){let fd=pmE('span');fd.textContent='\\u25CF ';" // fuse sense dot (state carries "fu" when sensing is configured)
+          "fd.style.color=r.fu==1?'#2c2':r.fu==2?'#e33':'#888';"
+          "fd.title=r.fu==1?'fuse OK - voltage present':r.fu==2?'no voltage after fuse - check fuse':'main power off';"
+          "lb.appendChild(fd);}"
         "lb.append(r.name||('Relay '+r.relay));"
         "let sp;"
         "if(r.seg==i){sp=pmE('span');sp.style.cssText='color:var(--c-g);font-size:smaller;';"
@@ -1336,6 +1518,38 @@ void PowerManager::addToJsonInfo(JsonObject &root) {
       awArr.add(String(F(" 0x")) + String(expanderAddr, HEX));
     }
 
+    // fuse / main power sense overview: a single green dot when every sensed fuse is fine,
+    // grey when the main rail is down (nothing to judge), otherwise only the broken ports
+    // are listed with red dots. Per-relay dots are on the coupled relay rows below.
+    if (_senseMask && awFound) {
+      String dots;
+      bool anySense = false, anyOk = false, anyFault = false;
+      for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
+        uint8_t fd = fuseDot(i);
+        if (fd == SENSE_NA) continue;
+        anySense = true;
+        if (fd == SENSE_OK) { anyOk = true; continue; }
+        if (fd != SENSE_FAULT) continue;
+        anyFault = true;
+        dots += senseDotHtml(fd);
+        dots += F("&nbsp;");
+        if (_relay[i].name[0]) dots += _relay[i].name;
+        else { dots += F("Relay "); dots += i; }
+        dots += F("&nbsp;&nbsp;");
+      }
+      if (anySense) {
+        if (!anyFault) dots = senseDotHtml(anyOk ? SENSE_OK : SENSE_IDLE);
+        user.createNestedArray(F("Fuses")).add(dots);
+      }
+      uint8_t md = mainDot();
+      if (md != SENSE_NA) {
+        String m = senseDotHtml(md);
+        m += F("&nbsp;");
+        m += (md == SENSE_OK) ? F("present") : ((md == SENSE_FAULT) ? F("AC relay on, no power detected") : F("not present"));
+        user.createNestedArray(F("Main power")).add(m);
+      }
+    }
+
     String uiDomString;
     for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
       if (_relay[i].pin<0 || !_relay[i].external) continue;
@@ -1375,6 +1589,8 @@ void PowerManager::addToJsonInfo(JsonObject &root) {
         }
       }
       uiDomString += _relay[i].state ? F(" (on)") : F(" (off)");
+      uint8_t fd = fuseDot(i); // fuse sense dot in front of the coupled relay's status
+      if (fd != SENSE_NA) uiDomString = senseDotHtml(fd) + F("&nbsp;") + uiDomString;
       infoArr.add(uiDomString);
     }
   }
@@ -1398,12 +1614,20 @@ void PowerManager::addToJsonState(JsonObject &root) {
     relay[FPSTR(_relay_str)] = i;
     relay["state"] = _relay[i].state;
     relay["seg"]   = _relay[i].segment;
+    uint8_t fd = fuseDot(i);
+    if (fd != SENSE_NA) relay["fu"] = fd; // fuse sense status (SENSE_OK/FAULT/IDLE) for the segment menu
     if (_relay[i].name[0]) relay["name"] = (const char*)_relay[i].name;
   }
+  uint8_t md = mainDot();
+  if (md != SENSE_NA) multiRelay["main"] = md; // main power sense status
   #else
   multiRelay[FPSTR(_relay_str)] = 0;
   multiRelay["state"] = _relay[0].state;
   multiRelay["seg"]   = _relay[0].segment;
+  uint8_t fd0 = fuseDot(0);
+  if (fd0 != SENSE_NA) multiRelay["fu"] = fd0;
+  uint8_t md0 = mainDot();
+  if (md0 != SENSE_NA) multiRelay["main"] = md0;
   if (_relay[0].name[0]) multiRelay["name"] = (const char*)_relay[0].name;
   #endif
 }
@@ -1461,6 +1685,9 @@ void PowerManager::addToConfig(JsonObject &root) {
   top[FPSTR(_blackPost)] = boPostMs;
   top[FPSTR(_stabilize_str)] = stabilizeSec;
   top[FPSTR(_minOff)] = minOffMs;
+  top[FPSTR(_mainSense)] = mainSensePin;
+  top[FPSTR(_mainInv)] = (uint8_t)(mainSenseInvert ? 1 : 0); // numeric: rendered as dropdowns on the settings page
+  top[FPSTR(_fuseInv)] = (uint8_t)(fuseSenseInvert ? 1 : 0);
   for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
     String parName = FPSTR(_relay_str); parName += '-'; parName += i;
     JsonObject relay = top.createNestedObject(parName);
@@ -1476,6 +1703,7 @@ void PowerManager::addToConfig(JsonObject &root) {
     relay[FPSTR(_external)]   = _relay[i].external;
     relay[FPSTR(_button)]     = _relay[i].button;
     relay[FPSTR(_segment_str)] = _relay[i].segment;
+    relay[FPSTR(_fusePin)]    = _relay[i].fusePin;
   }
   DEBUG_PRINTLN(F("PowerManager config saved."));
 }
@@ -1509,6 +1737,7 @@ void PowerManager::appendConfigData() {
       "let a=mrW('relay-'+r+':active-high'),e2=mrW('relay-'+r+':external');"
       "if(a)a.firstChild.nodeValue=' Active Low ';"
       "if(e2)e2.firstChild.nodeValue=' External control ';"
+      "let fw=mrW('relay-'+r+':fuse-pin');if(fw)fw.firstChild.nodeValue=' Fuse sense pin ';"
       "if(a&&e2){if(a.lastChild&&a.lastChild.nodeName=='BR')a.removeChild(a.lastChild);"
       "let dl=cE('span');dl.textContent='|';dl.style.cssText='opacity:.5;margin:0 8px;';"
       "a.after(dl);dl.after(e2);}"
@@ -1520,11 +1749,13 @@ void PowerManager::appendConfigData() {
           "let ws=mrW('relay-0:main-sync');"
           "if(ws){ws.firstChild.nodeValue=' Sync main power ';"
             "let dv=cE('div');dv.style.fontSize='smaller';"
-            "dv.innerHTML='all segments off &rarr; main power off; a segment turns it back on';"
+            "dv.innerHTML='all segments off &rarr; main power off; turning any segment back on automatically enables main power again';"
             "ws.insertBefore(dv,ws.lastChild);}"
           "let fm=()=>{let on=mk[1].checked;"
             "if(hu){hu.textContent=on?'Master AC relay':'Relay 0';hu.classList.toggle('warn',on);}"
             "if(w)w.style.display=on?'none':'';if(q)q.style.display=on?'none':'';"
+            // the Master AC relay has no fuse sense pin: the main rail is covered by the Power sensing section
+            "if(fw){fw.style.display=on?'none':'';if(on){let fi=d.getElementsByName('PowerManager:relay-0:fuse-pin');if(fi.length>1)fi[1].value=-1;}}"
             "if(ws)ws.style.display=on?'':'none';"
             "if(on)sg[1].value=99;else if(parseInt(sg[1].value)==99)sg[1].value=-1;"
             "fx();};"
@@ -1542,6 +1773,16 @@ void PowerManager::appendConfigData() {
   oappend(F("mrH(mrW('expander'),'Expander');"));
   oappend(F("mrH(mrW('broadcast-sec'),'Broadcast');"));
   oappend(F("mrH(mrW('black-pre-ms'),'Power sequencing');"));
+  // power sensing section (AW9523 input ports; fields exist for other expanders but are inert)
+  // polarity settings as dropdowns whose options read as sentences (an "invert" checkbox was unclear)
+  oappend(F("dd=addDropdown('PowerManager','main-sense-mode');addOption(dd,'high when power is present',0);addOption(dd,'low when power is present',1);"));
+  oappend(F("dd=addDropdown('PowerManager','fuse-sense-mode');addOption(dd,'high when the fuse is OK (voltage after the fuse)',0);addOption(dd,'high when the fuse is blown (indicator circuit)',1);"));
+  oappend(F("mrMS=mrW('main-sense-pin');mrH(mrMS,'Power sensing');"
+      "if(mrMS)mrMS.firstChild.nodeValue=' Main power sense pin ';"
+      "mrMM=mrW('main-sense-mode');if(mrMM)mrMM.firstChild.nodeValue=' Main power sense input is ';"
+      "mrFM=mrW('fuse-sense-mode');"
+      "if(mrFM){mrFM.firstChild.nodeValue=' Fuse sense inputs are ';"
+      "mrFM.insertBefore(Object.assign(cE('div'),{innerHTML:'Free AW9523 input ports can sense the main supply rail and the fuse of each output (the fuse sense pin is set per relay below). Status dots on the Info page and in the segment relay menu:<br><span style=color:#2c2>&#9679; green = OK</span>&nbsp;&nbsp;&nbsp;<span style=color:#e33>&#9679; red = fault</span>&nbsp;&nbsp;&nbsp;<span style=color:#888>&#9679; grey = main power off</span>'}),mrFM.lastChild).style.fontSize='smaller';}"));
   oappend(F("if(mrP){mrP.firstChild.nodeValue=' AW9523 Push-Pull ';mrP.insertBefore(Object.assign(cE('div'),{innerHTML:'P0_x drive mode, off = open-drain'}),mrP.lastChild).style.fontSize='smaller';}"));
   oappend(F("mrI=cE('div');mrI.style.fontSize='smaller';if(mrA)mrA.insertBefore(mrI,mrA.lastChild);"));
   // hide address & push-pull rows unless the matching expander is selected; show that expander's valid addresses
@@ -1551,7 +1792,9 @@ void PowerManager::appendConfigData() {
   // named pin dropdown entries for expander ports; only offered when an expander is configured
   // (change of expander type requires save & reload of this page)
   if (expanderType == EXPANDER_AW9523) {
-    oappend(F("d.extra.push({'PowerManager':{pin:[['P0_0',100],['P0_1',101],['P0_2',102],['P0_3',103],['P0_4',104],['P0_5',105],['P0_6',106],['P0_7',107],['P1_0',108],['P1_1',109],['P1_2',110],['P1_3',111],['P1_4',112],['P1_5',113],['P1_6',114],['P1_7',115]]}});"));
+    oappend(F("mrPP=[['P0_0',100],['P0_1',101],['P0_2',102],['P0_3',103],['P0_4',104],['P0_5',105],['P0_6',106],['P0_7',107],['P1_0',108],['P1_1',109],['P1_2',110],['P1_3',111],['P1_4',112],['P1_5',113],['P1_6',114],['P1_7',115]];"
+        "mrSP=[['none',-1]].concat(mrPP);"
+        "d.extra.push({'PowerManager':{pin:mrPP,'fuse-pin':mrSP,'main-sense-pin':mrSP}});"));
   } else if (expanderType == EXPANDER_PCF8574) {
     oappend(F("d.extra.push({'PowerManager':{pin:[['P0',100],['P1',101],['P2',102],['P3',103],['P4',104],['P5',105],['P6',106],['P7',107]]}});"));
   }
@@ -1598,8 +1841,8 @@ bool PowerManager::readFromConfig(JsonObject &root) {
   // fix I2C address if it does not match the selected expander (e.g. after changing type)
   if (expanderType == EXPANDER_AW9523 && (expanderAddr < 0x58 || expanderAddr > 0x5B)) expanderAddr = AW9523_ADDRESS;
   if (expanderType == EXPANDER_PCF8574 && expanderAddr >= 0x58) expanderAddr = PCF8574_ADDRESS;
-  // if I2C is not globally initialised just ignore
-  if (i2c_sda<0 || i2c_scl<0) expanderType = EXPANDER_NONE;
+  // an unusable I2C bus does NOT downgrade the configured expander (runtime check instead,
+  // see expanderAvailable()) - rewriting it here would persist the loss to cfg.json
   periodicBroadcastSec = top[FPSTR(_broadcast)] | periodicBroadcastSec;
   periodicBroadcastSec = min(900,max(0,(int)periodicBroadcastSec));
   HAautodiscovery = top[FPSTR(_HAautodiscovery)] | HAautodiscovery;
@@ -1612,6 +1855,10 @@ bool PowerManager::readFromConfig(JsonObject &root) {
   stabilizeSec = min(60,max(0,(int)stabilizeSec));
   minOffMs = top[FPSTR(_minOff)] | minOffMs;
   minOffMs = min(10000,max(0,(int)minOffMs));
+  int msp = top[FPSTR(_mainSense)] | (int)mainSensePin;
+  mainSensePin = (msp >= 100 && msp <= 115) ? msp : -1;
+  fuseSenseInvert = (top[FPSTR(_fuseInv)] | (int)fuseSenseInvert) != 0;
+  mainSenseInvert = (top[FPSTR(_mainInv)] | (int)mainSenseInvert) != 0;
 
   for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
     String parName = FPSTR(_relay_str); parName += '-'; parName += i;
@@ -1635,6 +1882,8 @@ bool PowerManager::readFromConfig(JsonObject &root) {
     if (seg < -1 || (seg >= (int)strip.getMaxSegments() && seg != POWERMANAGER_SEG_ANY)) seg = -1;
     if (i > 0 && seg == POWERMANAGER_SEG_ANY) seg = -1; // only the Master AC relay (relay 0) may follow all segments
     _relay[i].segment  = seg;
+    int fp = top[parName][FPSTR(_fusePin)] | (int)_relay[i].fusePin;
+    _relay[i].fusePin  = (fp >= 100 && fp <= 115) ? fp : -1;
     if (top[parName]["name"].is<const char*>()) strlcpy(_relay[i].name, top[parName]["name"].as<const char*>(), POWERMANAGER_NAME_LEN);
   }
   // relay 0 is the dedicated Master AC relay slot
@@ -1656,7 +1905,7 @@ bool PowerManager::readFromConfig(JsonObject &root) {
     DEBUG_PRINTLN(F(" config (re)loaded."));
   }
   // use "return !top["newestParameter"].isNull();" when updating Usermod with new features
-  return !top[FPSTR(_takeOver)].isNull();
+  return !top[FPSTR(_mainSense)].isNull();
 }
 
 // strings to reduce flash memory usage (used more than twice)
@@ -1688,6 +1937,10 @@ const char PowerManager::_minOff[]          PROGMEM = "min-off-ms";
 const char PowerManager::_master[]          PROGMEM = "master";
 const char PowerManager::_mainSync[]        PROGMEM = "main-sync";
 const char PowerManager::_takeOver[]        PROGMEM = "take-over-relays";
+const char PowerManager::_fusePin[]         PROGMEM = "fuse-pin";
+const char PowerManager::_mainSense[]       PROGMEM = "main-sense-pin";
+const char PowerManager::_fuseInv[]         PROGMEM = "fuse-sense-mode";   // 0 = high when the fuse is OK, 1 = high when blown
+const char PowerManager::_mainInv[]         PROGMEM = "main-sense-mode";   // 0 = high when power present, 1 = low when present
 
 
 static PowerManager powerManager;
