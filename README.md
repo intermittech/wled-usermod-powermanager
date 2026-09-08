@@ -7,9 +7,19 @@ stabilization, a dedicated Master AC relay and optional main-power sync.
 
 This usermod is heavily based on the multi_relay usermod made by blazoncek (see the Heritage section below).
 
-Requires a recent WLED base (v0.16 / 17.0-dev nightlies) with the external-usermod build system.
+Built and tested against **WLED 0.16** (the stable release branch; also compiles on the 17.0-dev nightlies). Needs WLED's external-usermod build system (0.16 or newer).
 
 Designed with the [QuinLED Dig-Next-2](https://dig-next.info/dig-next-2.html) WLED controller in mind, enabling the per port individual power output control hardware feature.
+
+## Prebuilt firmware (Dig-Next-2)
+
+Each [release](https://github.com/intermittech/wled-usermod-powermanager/releases) attaches a ready-to-flash ZIP for the
+QuinLED Dig-Next-2 (WLED 0.16 + this usermod, all board defaults compiled in): unzip and double-click
+`Flash-Dig-Next-2.bat` - it lists your serial ports, asks for the board's COM port, erases the board and
+writes the factory image using the bundled flasher (nothing to install). The ZIP also contains the plain
+`.bin` for OTA updates through WLED's *Manual OTA Update* page, the individual flash parts, an esptool
+variant of the batch file, and a NOTICE with the licenses of the bundled tools. Erase before flashing a
+board that ran another build: stored settings would otherwise override the compiled pin map.
 
 ## Installation
 
