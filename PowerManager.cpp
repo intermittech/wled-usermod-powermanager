@@ -111,7 +111,9 @@
 #ifndef POWERMANAGER_MAIN_SENSE_INVERT
   #define POWERMANAGER_MAIN_SENSE_INVERT false // true: main input reads low when power is present
 #endif
-#define POWERMANAGER_SENSE_GRACE_MS 1000   // rail rise/inrush grace before missing voltage counts as a fault
+#define POWERMANAGER_SENSE_GRACE_MS 1000   // inrush settle window: after any output switches on, a missing rail
+                                           // is not yet a fault and fuse inputs are not judged (an indicator can
+                                           // flicker while the inrush current drops voltage across its fuse)
 
 // sense input status (Info page dots, "fu"/"main" in the state JSON)
 #define SENSE_NA    0  // not configured / expander not found
@@ -119,9 +121,19 @@
 #define SENSE_FAULT 2  // voltage missing while the main rail is up - blown fuse / dead rail (red)
 #define SENSE_IDLE  3  // voltage missing, nothing to judge: main rail not up / main power not present (grey)
 
+// staggered bring-up: outputs never energise closer together than this, spreading the inrush
+// hit on the supply when several sections power up at once (boot, main power on, presets).
+// Every relay switching on counts as a reference for the next slot.
+#ifndef POWERMANAGER_STAGGER
+  #define POWERMANAGER_STAGGER true
+#endif
+#ifndef POWERMANAGER_STAGGER_MS
+  #define POWERMANAGER_STAGGER_MS 25
+#endif
+
 // power-on blackout phases (relay_t.boPhase)
 #define BO_NONE 0
-#define BO_PRE  1  // sending black frames, port still off
+#define BO_PRE  1  // port still off: black frames (if blackout enabled) until black-pre-ms passed AND the stagger slot is free
 #define BO_POST 2  // port energised, still sending black frames
 #define BO_FADE 3  // still black; cancelled stale transition is being destroyed, clean fade starts next frame
 
@@ -242,6 +254,9 @@ class PowerManager : public Usermod {
     uint16_t stabilizeSec;      // PSU stabilization (seconds): after the Master AC relay powers on,
                                 // the strip stays black and dependent coupled relays wait this long
     uint16_t minOffMs;          // minimum port off-time before re-energising (LED capacitor discharge)
+    bool     staggerEnabled;    // staggered bring-up: relays switch on at least staggerMs apart
+    uint16_t staggerMs;         // spacing between two switch-on events (any relay counts)
+    uint32_t _lastOnAt;         // last time any relay switched on (0 = never); staggered bring-up reference
     bool     masterEnabled;     // relay 0 acts as the Master AC relay (segment = POWERMANAGER_SEG_ANY)
     bool     masterMainSync;    // main power follows the Master AC relay (off when it cuts, back on with a segment)
     bool     _autoMainOff;      // this usermod switched main power off (a segment turning on restores it)
@@ -285,6 +300,8 @@ class PowerManager : public Usermod {
     static const char _blackPre[];
     static const char _blackPost[];
     static const char _minOff[];
+    static const char _stagger[];
+    static const char _staggerMs[];
     static const char _master[];
     static const char _mainSync[];
     static const char _takeOver[];
@@ -307,6 +324,8 @@ class PowerManager : public Usermod {
     void cancelSegTransitions(uint8_t r);
     bool isSegFading(uint8_t r);
     bool masterHoldsOn();
+    bool staggerSlotFree(uint32_t now);
+    bool inrushSettling(uint32_t now);
     bool awaitingPower(uint8_t r);
     bool dependentsStillOn();
     void setSegmentLink(uint8_t relay, int seg, bool persist = true);
@@ -491,8 +510,11 @@ void PowerManager::handleOffTimer() {
   bool activeRelays = false;
   for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
     if (_relay[i].active && _switchTimerStart > 0 && now - _switchTimerStart > (unsigned long)(offMode ? _relay[i].delayOff : _relay[i].delayOn)*1000) {
-      if (!_relay[i].external) switchRelay(i, !offMode);
-      _relay[i].active = false;
+      // switching on: wait for a free staggered bring-up slot (re-checked every tick); off is immediate
+      if (offMode || _relay[i].external || staggerSlotFree(now)) {
+        if (!_relay[i].external) switchRelay(i, !offMode);
+        _relay[i].active = false;
+      }
     } else if (periodicBroadcastSec && now - lastBroadcast > (periodicBroadcastSec*1000)) {
       if (_relay[i].pin>=0) publishMqtt(i);
     }
@@ -681,6 +703,9 @@ PowerManager::PowerManager()
   , boPostMs(POWERMANAGER_BLACK_POST_MS)
   , stabilizeSec(POWERMANAGER_STABILIZE)
   , minOffMs(POWERMANAGER_MIN_OFF_MS)
+  , staggerEnabled(POWERMANAGER_STAGGER)
+  , staggerMs(POWERMANAGER_STAGGER_MS)
+  , _lastOnAt(0)
   , masterEnabled(POWERMANAGER_MASTER)
   , masterMainSync(POWERMANAGER_MASTER_MAIN_SYNC)
   , _autoMainOff(false)
@@ -739,8 +764,8 @@ PowerManager::PowerManager()
 void PowerManager::switchRelay(uint8_t relay, bool mode) {
   if (relay>=POWERMANAGER_MAX_RELAYS || _relay[relay].pin<0) return;
   if (_relay[relay].pin >= 100 && !expanderAvailable()) return; // expander relay without a usable I2C bus: inert
-  if (_relay[relay].state != mode) { // timestamps drive the stabilization and minimum off-time windows
-    if (mode) _onAt[relay]  = millis();
+  if (_relay[relay].state != mode) { // timestamps drive the stabilization, minimum off-time and stagger windows
+    if (mode) { _onAt[relay] = millis(); _lastOnAt = _onAt[relay] ? _onAt[relay] : 1; }
     else      _offAt[relay] = millis();
   }
   _relay[relay].state = mode;
@@ -982,6 +1007,7 @@ void PowerManager::loop() {
  */
 void PowerManager::handleSensing() {
   if (!_senseMask || expanderType != EXPANDER_AW9523 || !awFound) return;
+  uint32_t now = millis();
   int16_t lo = awRegRead8(AW9523_REG_IN0);
   int16_t hi = awRegRead8(AW9523_REG_IN0+1);
   if (lo < 0 || hi < 0) return;
@@ -990,6 +1016,11 @@ void PowerManager::handleSensing() {
   // when the fuse is BLOWN, the main input may be wired active low
   uint16_t inv = (fuseSenseInvert ? _fuseMask : 0) | (mainSenseInvert ? (_senseMask & ~_fuseMask) : 0);
   raw ^= inv;
+  // inrush settle window: the inrush of an output that just switched on (the last one of a
+  // staggered bring-up in particular) can briefly light a blown-fuse indicator, so indicator-
+  // type fuse inputs keep their last stable state until the window has passed (a voltage-type
+  // reading of "present" is always trustworthy and is not held). The main rail keeps updating.
+  if (fuseSenseInvert && inrushSettling(now)) raw = (raw & ~_fuseMask) | (_senseStable & _fuseMask);
   if (raw == _senseRaw) { if (_senseCnt < 3) _senseCnt++; }
   else { _senseRaw = raw; _senseCnt = 1; }
   if (_senseCnt >= 3) _senseStable = raw;
@@ -1016,6 +1047,9 @@ uint8_t PowerManager::fuseDot(uint8_t r) {
   // so it can only be trusted while the main rail is up; a voltage-type input reading
   // "present" is proof by itself
   if (!mainUp) return (present && !fuseSenseInvert) ? SENSE_OK : SENSE_IDLE;
+  // inrush settle window after any output switched on: readings are not judged yet, a fault
+  // is only ever reported once the window has passed (see handleSensing())
+  if (inrushSettling(millis())) return present ? SENSE_OK : SENSE_IDLE;
   return present ? SENSE_OK : SENSE_FAULT;
 }
 
@@ -1052,7 +1086,9 @@ String PowerManager::senseDotHtml(uint8_t st) {
 //            (whichever ends later; toggling the segment back on cancels the pending cut).
 // Power-on:  segment on -> delay-on-s -> min-off-ms since the last cut -> PSU stabilization
 //            of master relays -> blackout sequence, advanced per loop pass by handleBlackout():
-//   BO_PRE:  handleOverlayDraw() paints the segment black every frame, port still off
+//   BO_PRE:  handleOverlayDraw() paints the segment black every frame (blackout enabled), port
+//            still off; it is switched on once black-pre-ms passed and the staggered bring-up
+//            slot is free (outputs energise at least stagger-ms apart, see staggerSlotFree())
 //   BO_POST: port energised while the incoming data is black; stays black over the power ramp
 //            (a master relay additionally holds all-black for stabilize-s so the PSU settles)
 //   BO_FADE: transitions are force-completed so a stale one (e.g. armed by a global power
@@ -1136,6 +1172,21 @@ bool PowerManager::masterHoldsOn() {
 }
 
 /**
+ * staggered bring-up: has enough time passed since the last relay switched on? Every switch-on
+ * counts (master, sections, external/API relays), so two outputs never energise within
+ * stagger-ms of each other - the supply sees one inrush at a time instead of all at once.
+ */
+// inrush settle window after the last relay switched on (see POWERMANAGER_SENSE_GRACE_MS)
+bool PowerManager::inrushSettling(uint32_t now) {
+  return _lastOnAt != 0 && now - _lastOnAt < POWERMANAGER_SENSE_GRACE_MS;
+}
+
+bool PowerManager::staggerSlotFree(uint32_t now) {
+  if (!staggerEnabled || staggerMs == 0 || _lastOnAt == 0) return true;
+  return now - _lastOnAt >= staggerMs;
+}
+
+/**
  * is any specific-segment coupled relay still switched on? An "any segment" master must be
  * the last to cut power: the sections it feeds may have longer off-delays than the master.
  */
@@ -1215,14 +1266,12 @@ void PowerManager::handleSegmentCoupling() {
       if (now - _pendingSince[i] < (uint32_t)_relay[i].delayOn * 1000) continue;
       if (now - _offAt[i] < minOffMs) continue; // let the LEDs discharge after a cut (prevents white flash)
       _pendingSince[i] = 0;
-      if (boPreMs || boPostMs) {
-        _relay[i].boPhase = BO_PRE; // handleOverlayDraw() paints the segment black from here on
-        _boStart[i] = now;
-        strip.trigger();            // make sure frames are being rendered/sent
-      } else {                      // blackout disabled: switch instantly
-        switchRelay(i, true);
-        if (_relay[i].delayOn) beginFadePhase(i); // the fade elapsed while waiting - restart it
-      }
+      // hand over to the per-pass power-on sequence (handleBlackout()): black window, staggered
+      // energise slot, post-power hold, fade restart. With blackout disabled the black windows
+      // are zero-length and no black is painted, but the stagger slot still applies.
+      _relay[i].boPhase = BO_PRE;
+      _boStart[i] = now;
+      strip.trigger();            // make sure frames are being rendered/sent
     } else {      // segment off, relay still on
       if (_pendingSince[i] == 0) _pendingSince[i] = now ? now : 1;
       // master relay: hold while any dependent section relay is still on - the PSU must be the
@@ -1268,8 +1317,8 @@ void PowerManager::handleBlackout() {
   }
   for (int i=0; i<POWERMANAGER_MAX_RELAYS; i++) {
     switch (_relay[i].boPhase) {
-      case BO_PRE: // black frames streaming, port still off
-        if (now - _boStart[i] >= boPreMs) {
+      case BO_PRE: // port still off (black frames streaming if blackout is enabled)
+        if (now - _boStart[i] >= boPreMs && staggerSlotFree(now)) { // staggered bring-up: one output per slot
           switchRelay(i, true); // LEDs power up while the incoming data is black
           _relay[i].boPhase = BO_POST;
           _boStart[i] = now;
@@ -1305,7 +1354,8 @@ void PowerManager::handleBlackout() {
  */
 bool PowerManager::awaitingPower(uint8_t r) {
   if (_relay[r].pin < 0 || !isCoupled(r)) return false;
-  if (_relay[r].boPhase != BO_NONE) return true;          // power-on sequence running
+  if (_relay[r].boPhase == BO_FADE) return true;          // one black frame while the stale transition is destroyed
+  if (_relay[r].boPhase != BO_NONE) return boPreMs || boPostMs; // power-on sequence: black window only with blackout enabled
   if (_relay[r].state || !(boPreMs || boPostMs)) return false; // port energised / blackout disabled
   if (_relay[r].pin >= 100 && !expanderAvailable()) return false;
   if (offMode) return false;
@@ -1685,6 +1735,8 @@ void PowerManager::addToConfig(JsonObject &root) {
   top[FPSTR(_blackPost)] = boPostMs;
   top[FPSTR(_stabilize_str)] = stabilizeSec;
   top[FPSTR(_minOff)] = minOffMs;
+  top[FPSTR(_stagger)] = staggerEnabled;
+  top[FPSTR(_staggerMs)] = staggerMs;
   top[FPSTR(_mainSense)] = mainSensePin;
   top[FPSTR(_mainInv)] = (uint8_t)(mainSenseInvert ? 1 : 0); // numeric: rendered as dropdowns on the settings page
   top[FPSTR(_fuseInv)] = (uint8_t)(fuseSenseInvert ? 1 : 0);
@@ -1770,6 +1822,13 @@ void PowerManager::appendConfigData() {
   oappend(F("mrA=mrW('expander-address');mrP=mrW('AW9523-pushpull');"));
   // section dividers + bold headers (the usermod's own h3 title stays the biggest)
   oappend(F("mrH=(el,t)=>{if(el)el.insertAdjacentHTML('beforebegin','<hr class=\"sml\"><p style=\"font-weight:bold;font-size:105%;margin:8px 0 4px;\">'+t+'</p>');};"));
+  // staggered bring-up: checkbox + spacing field (spacing greyed out while disabled)
+  oappend(F("mrSG=mrW('stagger');mrSM=mrW('stagger-ms');"
+      "if(mrSG){mrSG.firstChild.nodeValue=' Staggered bring-up ';"
+      "mrSG.insertBefore(Object.assign(cE('div'),{innerHTML:'outputs never switch on closer together than the spacing below - spreads the inrush hit on the power supply when several sections power up at once (boot, main power on, presets); a waiting output simply keeps its anti-flash black window a little longer'}),mrSG.lastChild).style.fontSize='smaller';}"
+      "if(mrSM)mrSM.firstChild.nodeValue=' Stagger spacing ms ';"
+      "let sgc=d.getElementsByName('PowerManager:stagger'),sgm=d.getElementsByName('PowerManager:stagger-ms');"
+      "if(sgc.length>1&&sgm.length>1){let fs=()=>{sgm[1].disabled=!sgc[1].checked;};sgc[1].addEventListener('change',fs);fs();}"));
   oappend(F("mrH(mrW('expander'),'Expander');"));
   oappend(F("mrH(mrW('broadcast-sec'),'Broadcast');"));
   oappend(F("mrH(mrW('black-pre-ms'),'Power sequencing');"));
@@ -1855,6 +1914,9 @@ bool PowerManager::readFromConfig(JsonObject &root) {
   stabilizeSec = min(60,max(0,(int)stabilizeSec));
   minOffMs = top[FPSTR(_minOff)] | minOffMs;
   minOffMs = min(10000,max(0,(int)minOffMs));
+  staggerEnabled = top[FPSTR(_stagger)] | staggerEnabled;
+  staggerMs = top[FPSTR(_staggerMs)] | staggerMs;
+  staggerMs = min(2000,max(0,(int)staggerMs));
   int msp = top[FPSTR(_mainSense)] | (int)mainSensePin;
   mainSensePin = (msp >= 100 && msp <= 115) ? msp : -1;
   fuseSenseInvert = (top[FPSTR(_fuseInv)] | (int)fuseSenseInvert) != 0;
@@ -1905,7 +1967,7 @@ bool PowerManager::readFromConfig(JsonObject &root) {
     DEBUG_PRINTLN(F(" config (re)loaded."));
   }
   // use "return !top["newestParameter"].isNull();" when updating Usermod with new features
-  return !top[FPSTR(_mainSense)].isNull();
+  return !top[FPSTR(_staggerMs)].isNull();
 }
 
 // strings to reduce flash memory usage (used more than twice)
@@ -1934,6 +1996,8 @@ const char PowerManager::_stabilize_str[]   PROGMEM = "stabilize-s";
 const char PowerManager::_blackPre[]        PROGMEM = "black-pre-ms";
 const char PowerManager::_blackPost[]       PROGMEM = "black-post-ms";
 const char PowerManager::_minOff[]          PROGMEM = "min-off-ms";
+const char PowerManager::_stagger[]         PROGMEM = "stagger";
+const char PowerManager::_staggerMs[]       PROGMEM = "stagger-ms";
 const char PowerManager::_master[]          PROGMEM = "master";
 const char PowerManager::_mainSync[]        PROGMEM = "main-sync";
 const char PowerManager::_takeOver[]        PROGMEM = "take-over-relays";

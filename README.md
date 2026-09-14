@@ -90,6 +90,7 @@ AW9523 specifics (boot-time detection, per-port configuration, push-pull vs open
 * **Master AC relay** - dedicated relay 0 slot for the PSU trigger: on while any segment is on, always the last to cut, 5s anti-cycling off-delay by default
 * **Main power sync** (optional) - WLED's power button mirrors reality: off when the master cuts, restored by switching a segment on
 * **Power sequencing** - per-relay on/off delays, fade-aware power-off, anti-flash black frames around power-on, PSU stabilization window, minimum off-time against rapid-cycle flashes
+* **Staggered bring-up** - outputs switch on one at a time (25 ms apart by default), so the power supply sees one inrush at a time instead of every section at once
 * **Power sensing** (optional) - fuse state per output and main supply rail presence via spare AW9523 inputs, shown as green/red/grey status dots on the Info page and in the segment menu
 * **Named relays** - up to 16 outputs named after your physical ports, shown in the segment menu, Info page and Home Assistant
 * **Take over all relays** (optional) - unconfigured relays stay off until given a role
