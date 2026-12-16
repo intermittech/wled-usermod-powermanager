@@ -7,7 +7,7 @@ stabilization, a dedicated Master AC relay and optional main-power sync.
 
 This usermod is heavily based on the multi_relay usermod made by blazoncek (see the Heritage section below).
 
-Built and tested against **WLED 0.16** (the stable release branch; also compiles on the 17.0-dev nightlies). Needs WLED's external-usermod build system (0.16 or newer).
+Built and tested against **WLED 0.16** (the stable release branch). Since v1.3.1 it also builds against current WLED main (17.0-dev) and follows main's reworked segment transitions; hardware testing so far was done on 0.16. Needs WLED's external-usermod build system (0.16 or newer).
 
 Designed with the [QuinLED Dig-Next-2](https://dig-next.info/dig-next-2.html) WLED controller in mind, enabling the per port individual power output control hardware feature.
 

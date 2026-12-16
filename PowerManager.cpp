@@ -1102,6 +1102,21 @@ String PowerManager::senseDotHtml(uint8_t st) {
 // wired, bench supply, boot with the supply already up).
 // --------------------------------------------------------------------------------------------
 
+// WLED version compatibility of the fade handling below. WLED main (17.0-dev) reworked segment
+// transitions (wled/WLED#5729): startTransition(dur, segmentCopy) became startTransition(dur, kind)
+// with power-transition flags, and both tricks used on 0.16 silently stopped working there:
+// startTransition(0) no longer cancels a running transition, and startTransition() ignores a
+// segment that is off unless the call is flagged as a power toggle. TRANSITION_KIND_DEFAULT
+// arrived with that rework, so it identifies the new engine (the VERSION code can't: the 0.16
+// branch carries the same build dates as main).
+#ifdef TRANSITION_KIND_DEFAULT
+// Segment::stopTransition() is protected on main. Taking its member pointer through a derived
+// class is the standard-conforming way to call it (this struct is never instantiated).
+struct PMSegmentAccess : Segment {
+  static void endTransition(Segment &seg) { (seg.*(&PMSegmentAccess::stopTransition))(); }
+};
+#endif
+
 /**
  * is any segment the relay is coupled to still running a transition (fade)?
  */
@@ -1112,20 +1127,36 @@ bool PowerManager::isSegFading(uint8_t r) {
 }
 
 /**
- * force any running transition on the relay's segment(s) to complete (duration 0);
- * it is destroyed on the next serviced frame
+ * force any running transition on the relay's segment(s) to complete. On 0.16 it gets
+ * duration 0 and is destroyed on the next serviced frame; on main it is ended right away.
  */
 void PowerManager::cancelSegTransitions(uint8_t r) {
+#ifdef TRANSITION_KIND_DEFAULT
+  forOwnedSegments(r, [](Segment &seg) { PMSegmentAccess::endTransition(seg); });
+#else
   forOwnedSegments(r, [](Segment &seg) { seg.startTransition(0); });
+#endif
 }
 
-// restart a segment's fade from black: with `on` temporarily false, startTransition()
-// re-captures a running fade-up's "from" brightness as ~0 and restarts its timer, or
-// starts a fresh transition from 0 if there is none
+// restart a segment's fade from black
 static void fadeFromBlack(Segment &seg) {
+#ifdef TRANSITION_KIND_DEFAULT
+  // main: end whatever transition is running (one may have started since cancelSegTransitions(),
+  // and a running power-on transition would ignore the new request), then start the same
+  // power-on transition seg.setOption(SEG_OPTION_ON, true) does. With `on` still false the fresh
+  // transition starts from brightness 0; for spatial blending styles the off-state copy is
+  // painted black while the segment is revealed.
+  PMSegmentAccess::endTransition(seg);
+  seg.on = false;
+  seg.startTransition(strip.getTransition(), TRANSITION_KIND_DEFAULT | TRANSITION_POWER_TOGGLE);
+  seg.on = true;
+#else
+  // 0.16: with `on` temporarily false, startTransition() re-captures a running fade-up's "from"
+  // brightness as ~0 and restarts its timer, or starts a fresh transition from 0 if there is none
   seg.on = false;
   seg.startTransition(strip.getTransition(), blendingStyle != TRANSITION_FADE);
   seg.on = true;
+#endif
 }
 
 /**
@@ -1140,6 +1171,9 @@ void PowerManager::restartSegmentFade(uint8_t r) {
     if (seg.on) { fadeFromBlack(seg); restarted = true; }
   });
   if (!restarted) return;
+#ifndef TRANSITION_KIND_DEFAULT
+  // 0.16 only (main no longer ends segment transitions with the global window, and renamed the
+  // globals used here to briOld16/briT16):
   if (strip.getTransition()) {
     // handleTransitions() force-ends ALL segment transitions (setTransitionMode(false)) when the
     // global transition window - started at the original on-click - expires. Re-open it so it
@@ -1151,6 +1185,7 @@ void PowerManager::restartSegmentFade(uint8_t r) {
     transitionStartTime = millis();
     transitionActive = true;
   }
+#endif
   strip.trigger(); // rendering may have gone idle during a long hold (PSU stabilization)
 }
 
@@ -1204,7 +1239,7 @@ void PowerManager::beginFadePhase(uint8_t r) {
   _relay[r].boPhase = BO_FADE;
   _boStart[r] = millis();
   cancelSegTransitions(r);
-  strip.trigger(); // the next serviced frame destroys the cancelled transition(s)
+  strip.trigger(); // 0.16: the next serviced frame destroys the cancelled transition(s)
 }
 
 /**
